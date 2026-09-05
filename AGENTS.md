@@ -5,8 +5,9 @@ Notes for AI agents and contributors working on this repository.
 ## Project overview
 
 `mx` is a small Rust CLI that extracts the content under one or more headings
-from a markdown file. Source lives entirely in `src/main.rs`; there is no
-library crate, no integration test crate, and no examples.
+from a markdown file. Source lives in `src/main.rs` (CLI + parsing) and
+`src/mcp.rs` (the MCP server); there is no library crate, no integration test
+crate, and no examples.
 
 ## Build, run, lint
 
@@ -20,12 +21,14 @@ library crate, no integration test crate, and no examples.
 
 ## Layout
 
-- `Cargo.toml` — package name `mx`, single dependency `clap` (derive,
-  `wrap_help`).
-- `src/main.rs` — entire program. Entry point at `main` (`src/main.rs:19`),
-  CLI parsing via the `Opts` struct (`src/main.rs:5`), section parsing in
-  `parse_sections` (`src/main.rs:52`), heading detection in `parse_heading`
-  (`src/main.rs:81`).
+- `Cargo.toml` — package name `mx`, dependencies `clap` (derive, `wrap_help`)
+  and `serde_json` (used only by the MCP server).
+- `src/main.rs` — CLI. Entry point at `main`, CLI parsing via the `Opts`
+  struct, extraction in `excerpt` (shared with the MCP server), section
+  parsing in `parse_sections`, heading detection in `parse_heading`.
+- `src/mcp.rs` — the `mx --mcp` server. A hand-rolled JSON-RPC 2.0 / stdio
+  MCP implementation (no SDK dependency). Reuses `crate::excerpt` and
+  `crate::parse_sections` from `main.rs`.
 - `Cargo.lock` — checked in.
 - `.gitignore` — ignores `/target`.
 
@@ -35,7 +38,30 @@ Defined by `Opts` in `src/main.rs:5`. The heading flag is `-s` / `--section`
 (not `-h`, which is reserved by clap for help). Multiple values may be passed
 either by repeating the flag or by comma-separating: `-s "A","B"` and
 `-s "A" -s "B"` are equivalent. `clap` is built with the `wrap_help` feature
-so long help text wraps in narrow terminals.
+so long help text wraps in narrow terminals. `-i` / `--index` selects a
+zero-based scene within each requested section (see the scene model below).
+`--index` requires exactly one `-s` (enforced in `run` and in the MCP
+`excerpt` handler; extracting a scene from several sections is rejected).
+`--mcp` runs the MCP server instead of extracting, and `--mcp-config` prints a
+ready-to-paste `mcpServers` block (via `print_mcp_config`, using
+`std::env::current_exe()`) and exits. Both `--mcp` and `--mcp-config` conflict
+with `file`/`-s`/`-i`, and `file` is optional when either is present
+(`required_unless_present_any`).
+
+## MCP server
+
+Lives in `src/mcp.rs`, entered via `mx --mcp` (dispatched at the top of `run`).
+It is a minimal hand-rolled JSON-RPC 2.0 server over stdio: one JSON message
+per line, requests answered by id, notifications (`notifications/*`, no id)
+answered with silence. Handled methods: `initialize`, `tools/list`,
+`tools/call`, `ping`. Three tools are exposed — `excerpt` (mirrors the CLI:
+`sections` array plus `file`/`content`, plus an optional `index`),
+`list_headings`, and `scenes` (splits one `section` on `<br>` lines and returns
+the scenes as one content block each, via `multi_text_result`). Tool-level
+problems (bad args, file read failure, nothing matched) come back as a normal
+result with `isError: true`, not a JSON-RPC error; only unknown methods use a
+JSON-RPC error. Keep stdout for protocol messages only — never log to it.
+`PROTOCOL_VERSION` is the fallback echoed when a client sends no version.
 
 ## Section model
 
@@ -49,8 +75,22 @@ Implemented in `parse_sections` (`src/main.rs:52`). The parser is two-pass:
    the heading itself plus every nested sub-section.
 
 This means asking for a chapter returns the chapter *and* its sub-sections, and
-asking for a sub-heading returns just that sub-heading. Duplicate titles all
-match, in file order, separated by a blank line on output.
+asking for a sub-heading returns just that sub-heading. `parse_sections` still
+returns every heading (duplicates included), but `excerpt` (`src/main.rs`)
+emits only the *first* matching section per requested title; multiple requested
+headings are separated by a blank line on output.
+
+## Scene model
+
+`split_scenes` (`src/main.rs`) divides a section's `content` on lines that are
+*solely* a break tag — `is_break_line` compacts a line (strips all whitespace,
+lowercases) and matches `<br>` or `<br/>`, so `<br>`, `<br/>`, and `<br />` on
+their own line all split; an inline `<br>` mid-text does not. N break lines
+yield N+1 scenes: scene 0 carries the heading line, later scenes are the text
+between breaks. `excerpt`'s `index` and the MCP `scenes` tool both build on it.
+An out-of-range `--index` produces a `Miss::Index` (distinct stderr message
+from `Miss::Heading`), reported like a missing heading — warned, skipped,
+exit 0.
 
 ## Code conventions
 

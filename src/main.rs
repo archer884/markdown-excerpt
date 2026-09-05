@@ -1,3 +1,5 @@
+mod mcp;
+
 use std::{fs, io, process};
 
 use clap::Parser;
@@ -5,15 +7,51 @@ use clap::Parser;
 #[derive(Parser)]
 #[command(name = "mx")]
 struct Opts {
-    file: String,
+    #[arg(required_unless_present_any = ["mcp", "mcp_config"])]
+    file: Option<String>,
 
     #[arg(short = 's', long = "section", value_delimiter = ',')]
     headings: Vec<String>,
+
+    #[arg(short = 'i', long = "index")]
+    index: Option<usize>,
+
+    #[arg(long = "mcp", conflicts_with_all = ["file", "headings", "index", "mcp_config"])]
+    mcp: bool,
+
+    #[arg(long = "mcp-config", conflicts_with_all = ["file", "headings", "index"])]
+    mcp_config: bool,
 }
 
 struct Section {
     title: String,
     content: String,
+}
+
+#[derive(Debug, PartialEq)]
+enum Miss {
+    Heading(String),
+    Index {
+        heading: String,
+        index: usize,
+        count: usize,
+    },
+}
+
+impl std::fmt::Display for Miss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Miss::Heading(h) => write!(f, "mx: heading not found: '{h}'"),
+            Miss::Index {
+                heading,
+                index,
+                count,
+            } => write!(
+                f,
+                "mx: section '{heading}' has no scene at index {index} (has {count})"
+            ),
+        }
+    }
 }
 
 fn main() {
@@ -24,29 +62,121 @@ fn main() {
 }
 
 fn run(opts: Opts) -> io::Result<()> {
-    let content = fs::read_to_string(&opts.file)?;
-    let sections = parse_sections(&content);
+    if opts.mcp_config {
+        print_mcp_config();
+        return Ok(());
+    }
 
+    if opts.mcp {
+        return mcp::serve();
+    }
+
+    if opts.index.is_some() && opts.headings.len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "mx: --index requires exactly one --section",
+        ));
+    }
+
+    let file = opts
+        .file
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "mx: no file given"))?;
+    let content = fs::read_to_string(&file)?;
+    let (output, missing) = excerpt(&content, &opts.headings, opts.index);
+
+    for miss in &missing {
+        eprintln!("{miss}");
+    }
+
+    print!("{output}");
+
+    Ok(())
+}
+
+fn print_mcp_config() {
+    let command = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(String::from))
+        .unwrap_or_else(|| "mx".to_string());
+
+    let config = serde_json::json!({
+        "mcpServers": {
+            "mx": {
+                "command": command,
+                "args": ["--mcp"]
+            }
+        }
+    });
+
+    println!("{}", serde_json::to_string_pretty(&config).unwrap());
+}
+
+fn excerpt(content: &str, headings: &[String], index: Option<usize>) -> (String, Vec<Miss>) {
+    let sections = parse_sections(content);
+
+    let mut output = String::new();
+    let mut missing = Vec::new();
     let mut first = true;
 
-    for heading in &opts.headings {
-        let matches: Vec<_> = sections.iter().filter(|s| s.title == *heading).collect();
-
-        if matches.is_empty() {
-            eprintln!("mx: heading not found: '{}'", heading);
+    for heading in headings {
+        let Some(section) = sections.iter().find(|s| s.title == *heading) else {
+            missing.push(Miss::Heading(heading.clone()));
             continue;
-        }
+        };
 
-        for section in matches {
-            if !first {
-                println!();
+        let chunk = match index {
+            None => section.content.clone(),
+            Some(i) => {
+                let scenes = split_scenes(&section.content);
+                match scenes.get(i) {
+                    Some(scene) => scene.clone(),
+                    None => {
+                        missing.push(Miss::Index {
+                            heading: heading.clone(),
+                            index: i,
+                            count: scenes.len(),
+                        });
+                        continue;
+                    }
+                }
             }
-            print!("{}", section.content);
-            first = false;
+        };
+
+        if !first {
+            output.push('\n');
+        }
+        output.push_str(&chunk);
+        first = false;
+    }
+
+    (output, missing)
+}
+
+fn split_scenes(content: &str) -> Vec<String> {
+    let mut scenes = Vec::new();
+    let mut current = String::new();
+
+    for line in content.lines() {
+        if is_break_line(line) {
+            scenes.push(std::mem::take(&mut current));
+        } else {
+            current.push_str(line);
+            current.push('\n');
         }
     }
 
-    Ok(())
+    scenes.push(current);
+    scenes
+}
+
+fn is_break_line(line: &str) -> bool {
+    let compact: String = line
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+
+    compact == "<br>" || compact == "<br/>"
 }
 
 fn parse_sections(content: &str) -> Vec<Section> {
@@ -228,6 +358,83 @@ mod tests {
     fn parse_sections_hash_without_space_is_content() {
         let s = sections("# A\n#hashtag\nbody\n");
         assert_eq!(s, vec![("A".into(), "# A\n#hashtag\nbody\n".into())]);
+    }
+
+    #[test]
+    fn excerpt_single_heading() {
+        let (out, missing) = excerpt("# A\nbody\n# B\nb\n", &["A".into()], None);
+        assert_eq!(out, "# A\nbody\n");
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn excerpt_blank_line_separates_matches() {
+        let (out, missing) = excerpt("# A\na\n# B\nb\n", &["A".into(), "B".into()], None);
+        assert_eq!(out, "# A\na\n\n# B\nb\n");
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn excerpt_reports_missing_and_keeps_found() {
+        let (out, missing) = excerpt("# A\na\n", &["Nope".into(), "A".into()], None);
+        assert_eq!(out, "# A\na\n");
+        assert_eq!(missing, vec![Miss::Heading("Nope".into())]);
+    }
+
+    #[test]
+    fn excerpt_returns_only_first_instance() {
+        let (out, missing) = excerpt("# X\nfirst\n# X\nsecond\n", &["X".into()], None);
+        assert_eq!(out, "# X\nfirst\n");
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn excerpt_all_missing_is_empty() {
+        let (out, missing) = excerpt("# A\na\n", &["X".into(), "Y".into()], None);
+        assert!(out.is_empty());
+        assert_eq!(
+            missing,
+            vec![Miss::Heading("X".into()), Miss::Heading("Y".into())]
+        );
+    }
+
+    #[test]
+    fn excerpt_index_selects_scene() {
+        let content = "# S\nintro\n<br>\nscene two\n<br>\nscene three\n";
+        let (out, missing) = excerpt(content, &["S".into()], Some(1));
+        assert_eq!(out, "scene two\n");
+        assert!(missing.is_empty());
+
+        let (out, _) = excerpt(content, &["S".into()], Some(0));
+        assert_eq!(out, "# S\nintro\n");
+    }
+
+    #[test]
+    fn excerpt_index_out_of_range_reports() {
+        let (out, missing) = excerpt("# S\nonly\n", &["S".into()], Some(3));
+        assert!(out.is_empty());
+        assert_eq!(
+            missing,
+            vec![Miss::Index {
+                heading: "S".into(),
+                index: 3,
+                count: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn split_scenes_variants_and_count() {
+        assert_eq!(split_scenes("a\nb\n"), vec!["a\nb\n"]);
+        assert_eq!(
+            split_scenes("a\n<br>\nb\n<br/>\nc\n<br />\nd\n"),
+            vec!["a\n", "b\n", "c\n", "d\n"]
+        );
+    }
+
+    #[test]
+    fn split_scenes_ignores_inline_br() {
+        assert_eq!(split_scenes("a <br> b\n"), vec!["a <br> b\n"]);
     }
 
     #[test]
