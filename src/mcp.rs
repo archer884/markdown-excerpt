@@ -145,6 +145,33 @@ fn tools_list_result() -> Value {
                     },
                     "required": ["section"]
                 }
+            },
+            {
+                "name": "metadata",
+                "description": "Return compact JSON metadata for a markdown document's \
+                    structure. Call this before `excerpt` or `scenes` when you need exact \
+                    heading titles, levels, or scene counts — do not guess. Omit `section` \
+                    for a document outline (`level`, `title`, `scene_count` per heading). \
+                    Pass `section` for that section's per-scene `chars`/`lines`. Pass \
+                    `section` and `index` for one scene. Provide either `file` or `content`.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "file": source["file"],
+                        "content": source["content"],
+                        "section": {
+                            "type": "string",
+                            "description": "Heading title to inspect, matched case-sensitively. \
+                                Omit for the whole-document outline."
+                        },
+                        "index": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Zero-based scene index within `section`. \
+                                Requires `section`."
+                        }
+                    }
+                }
             }
         ]
     })
@@ -158,6 +185,7 @@ fn tools_call_result(req: &Value) -> Value {
         "excerpt" => run_excerpt(args),
         "list_headings" => run_list_headings(args),
         "scenes" => run_scenes(args),
+        "metadata" => run_metadata(args),
         other => text_result(format!("mx: unknown tool '{other}'"), true),
     }
 }
@@ -239,6 +267,24 @@ fn run_list_headings(args: &Value) -> Value {
     }
 
     text_result(titles.join("\n"), false)
+}
+
+fn run_metadata(args: &Value) -> Value {
+    let content = match load_content(args) {
+        Ok(c) => c,
+        Err(e) => return text_result(e, true),
+    };
+
+    let section = args.get("section").and_then(Value::as_str);
+    let index = args
+        .get("index")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+
+    match crate::metadata(&content, section, index) {
+        Ok(value) => text_result(value.to_string(), false),
+        Err(e) => text_result(e, true),
+    }
 }
 
 fn load_content(args: &Value) -> Result<String, String> {

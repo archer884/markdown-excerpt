@@ -25,10 +25,11 @@ crate, and no examples.
   and `serde_json` (used only by the MCP server).
 - `src/main.rs` — CLI. Entry point at `main`, CLI parsing via the `Opts`
   struct, extraction in `excerpt` (shared with the MCP server), section
-  parsing in `parse_sections`, heading detection in `parse_heading`.
+  parsing in `parse_sections`, heading detection in `parse_heading`,
+  compact structure JSON in `metadata`.
 - `src/mcp.rs` — the `mx --mcp` server. A hand-rolled JSON-RPC 2.0 / stdio
-  MCP implementation (no SDK dependency). Reuses `crate::excerpt` and
-  `crate::parse_sections` from `main.rs`.
+  MCP implementation (no SDK dependency). Reuses `crate::excerpt`,
+  `crate::parse_sections`, and `crate::metadata` from `main.rs`.
 - `Cargo.lock` — checked in.
 - `.gitignore` — ignores `/target`.
 
@@ -54,14 +55,18 @@ Lives in `src/mcp.rs`, entered via `mx --mcp` (dispatched at the top of `run`).
 It is a minimal hand-rolled JSON-RPC 2.0 server over stdio: one JSON message
 per line, requests answered by id, notifications (`notifications/*`, no id)
 answered with silence. Handled methods: `initialize`, `tools/list`,
-`tools/call`, `ping`. Three tools are exposed — `excerpt` (mirrors the CLI:
+`tools/call`, `ping`. Four tools are exposed — `excerpt` (mirrors the CLI:
 `sections` array plus `file`/`content`, plus an optional `index`),
-`list_headings`, and `scenes` (splits one `section` on `<br>` lines and returns
-the scenes as one content block each, via `multi_text_result`). Tool-level
-problems (bad args, file read failure, nothing matched) come back as a normal
-result with `isError: true`, not a JSON-RPC error; only unknown methods use a
-JSON-RPC error. Keep stdout for protocol messages only — never log to it.
-`PROTOCOL_VERSION` is the fallback echoed when a client sends no version.
+`list_headings`, `scenes` (splits one `section` on `<br>` lines and returns
+the scenes as one content block each, via `multi_text_result`), and
+`metadata` (compact JSON structure: omit `section` for a document outline of
+`level`/`title`/`scene_count` per heading; pass `section` for per-scene
+`chars`/`lines`; pass `section`+`index` for one scene — no content previews).
+Tool-level problems (bad args, file read failure, nothing matched) come back
+as a normal result with `isError: true`, not a JSON-RPC error; only unknown
+methods use a JSON-RPC error. Keep stdout for protocol messages only — never
+log to it. `PROTOCOL_VERSION` is the fallback echoed when a client sends no
+version.
 
 ## Section model
 

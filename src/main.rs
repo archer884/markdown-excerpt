@@ -24,6 +24,7 @@ struct Opts {
 }
 
 struct Section {
+    level: usize,
     title: String,
     content: String,
 }
@@ -200,12 +201,77 @@ fn parse_sections(content: &str) -> Vec<Section> {
 
         let content = lines[line_idx..end_line].join("\n") + "\n";
         sections.push(Section {
+            level,
             title: title.clone(),
             content,
         });
     }
 
     sections
+}
+
+fn metadata(
+    content: &str,
+    section: Option<&str>,
+    index: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    if index.is_some() && section.is_none() {
+        return Err("mx: 'index' requires a section".to_string());
+    }
+
+    let sections = parse_sections(content);
+
+    match (section, index) {
+        (None, None) => Ok(serde_json::json!({
+            "headings": sections.iter().map(|s| {
+                serde_json::json!({
+                    "level": s.level,
+                    "title": s.title,
+                    "scene_count": split_scenes(&s.content).len()
+                })
+            }).collect::<Vec<_>>()
+        })),
+        (Some(heading), None) => {
+            let s = sections
+                .iter()
+                .find(|s| s.title == heading)
+                .ok_or_else(|| format!("mx: heading not found: '{heading}'"))?;
+            let scenes = split_scenes(&s.content);
+            Ok(serde_json::json!({
+                "level": s.level,
+                "title": s.title,
+                "scene_count": scenes.len(),
+                "scenes": scenes.iter().enumerate().map(|(i, scene)| {
+                    serde_json::json!({
+                        "index": i,
+                        "chars": scene.chars().count(),
+                        "lines": scene.lines().count()
+                    })
+                }).collect::<Vec<_>>()
+            }))
+        }
+        (Some(heading), Some(i)) => {
+            let s = sections
+                .iter()
+                .find(|s| s.title == heading)
+                .ok_or_else(|| format!("mx: heading not found: '{heading}'"))?;
+            let scenes = split_scenes(&s.content);
+            match scenes.get(i) {
+                Some(scene) => Ok(serde_json::json!({
+                    "index": i,
+                    "chars": scene.chars().count(),
+                    "lines": scene.lines().count(),
+                    "title": s.title,
+                    "level": s.level
+                })),
+                None => Err(format!(
+                    "mx: section '{heading}' has no scene at index {i} (has {})",
+                    scenes.len()
+                )),
+            }
+        }
+        (None, Some(_)) => unreachable!(),
+    }
 }
 
 fn parse_heading(line: &str) -> Option<(usize, String)> {
@@ -447,5 +513,82 @@ mod tests {
                 ("X".into(), "# X\nsecond\n".into()),
             ]
         );
+    }
+
+    #[test]
+    fn metadata_document_outline() {
+        let content = "# A\na\n<br>\nb\n## B\nc\n";
+        let meta = metadata(content, None, None).unwrap();
+        assert_eq!(
+            meta,
+            serde_json::json!({
+                "headings": [
+                    { "level": 1, "title": "A", "scene_count": 2 },
+                    { "level": 2, "title": "B", "scene_count": 1 }
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn metadata_empty_document() {
+        let meta = metadata("", None, None).unwrap();
+        assert_eq!(meta, serde_json::json!({ "headings": [] }));
+    }
+
+    #[test]
+    fn metadata_section_with_scenes() {
+        let content = "# S\nintro\n<br>\nscene two\n<br>\nscene three\n";
+        let meta = metadata(content, Some("S"), None).unwrap();
+        assert_eq!(meta["level"], 1);
+        assert_eq!(meta["title"], "S");
+        assert_eq!(meta["scene_count"], 3);
+        assert_eq!(meta["scenes"].as_array().unwrap().len(), 3);
+        assert_eq!(meta["scenes"][0]["index"], 0);
+        assert_eq!(meta["scenes"][1]["index"], 1);
+        assert!(meta["scenes"][0]["chars"].as_u64().unwrap() > 0);
+        assert!(meta["scenes"][0]["lines"].as_u64().unwrap() > 0);
+        assert!(
+            !meta["scenes"][0]
+                .as_object()
+                .unwrap()
+                .contains_key("preview")
+        );
+    }
+
+    #[test]
+    fn metadata_scene_by_index() {
+        let content = "# S\nintro\n<br>\nscene two\n";
+        let meta = metadata(content, Some("S"), Some(1)).unwrap();
+        assert_eq!(meta["index"], 1);
+        assert_eq!(meta["title"], "S");
+        assert_eq!(meta["level"], 1);
+        assert_eq!(meta["chars"], "scene two\n".chars().count() as u64);
+        assert_eq!(meta["lines"], 1);
+    }
+
+    #[test]
+    fn metadata_index_requires_section() {
+        let err = metadata("# A\na\n", None, Some(0)).unwrap_err();
+        assert_eq!(err, "mx: 'index' requires a section");
+    }
+
+    #[test]
+    fn metadata_heading_not_found() {
+        let err = metadata("# A\na\n", Some("Nope"), None).unwrap_err();
+        assert_eq!(err, "mx: heading not found: 'Nope'");
+    }
+
+    #[test]
+    fn metadata_index_out_of_range() {
+        let err = metadata("# S\nonly\n", Some("S"), Some(3)).unwrap_err();
+        assert_eq!(err, "mx: section 'S' has no scene at index 3 (has 1)");
+    }
+
+    #[test]
+    fn parse_sections_stores_level() {
+        let secs = parse_sections("# A\n## B\n");
+        assert_eq!(secs[0].level, 1);
+        assert_eq!(secs[1].level, 2);
     }
 }
